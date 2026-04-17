@@ -1,0 +1,76 @@
+{% extends "templates/web.html" %}
+
+{% block title %}{{ _("Archived Record") }}{% endblock %}
+
+{% block page_content %}
+<div class="container" style="max-width:1200px; padding:24px 16px;">
+    <div style="display:flex; align-items:center; justify-content:space-between;">
+        <div>
+            <h3 style="margin:0;">{{ doctype }} - {{ record_name }}</h3>
+            <div class="text-muted">
+                {{ _("Archived record") }}
+                {% if record.get("_archive_fiscal_year") %}
+                    &mdash; {{ _("Fiscal Year") }}: <strong>{{ record["_archive_fiscal_year"] }}</strong>
+                {% endif %}
+                {% if record.get("_archived_on") %}
+                    &mdash; {{ _("Archived on") }}: {{ record["_archived_on"] }}
+                {% endif %}
+            </div>
+        </div>
+        <div>
+            <a href="/archived-data/{{ doctype_slug }}" class="btn btn-default btn-sm">&larr; {{ _("Back") }}</a>
+            <button class="btn btn-default btn-sm" onclick="window.print()">{{ _("Print") }}</button>
+        </div>
+    </div>
+
+    {% if error %}
+        <div class="alert alert-danger" style="margin-top:24px;">{{ error }}</div>
+    {% else %}
+
+    <div style="background:#fff; border:1px solid #e5e7eb; border-radius:8px; padding:16px; margin-top:16px;">
+        <table class="table table-bordered">
+            <tbody>
+            {% for k, v in record.items() %}
+                {% if not k.startswith("_") %}
+                <tr>
+                    <th style="width:220px;">{{ k }}</th>
+                    <td>{{ v if v is not none else "" }}</td>
+                </tr>
+                {% endif %}
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    {% for fieldname, rows in children.items() %}
+        {% if rows %}
+        <h4 style="margin-top:24px;">{{ fieldname }}</h4>
+        <div style="overflow:auto; background:#fff; border:1px solid #e5e7eb; border-radius:8px;">
+            <table class="table" style="margin:0;">
+                <thead>
+                    <tr>
+                        {% for k in rows[0].keys() %}
+                            {% if not k.startswith("_") %}
+                                <th>{{ k }}</th>
+                            {% endif %}
+                        {% endfor %}
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for r in rows %}
+                    <tr>
+                        {% for k, v in r.items() %}
+                            {% if not k.startswith("_") %}
+                                <td>{{ v if v is not none else "" }}</td>
+                            {% endif %}
+                        {% endfor %}
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% endif %}
+    {% endfor %}
+    {% endif %}
+</div>
+{% endblock %}

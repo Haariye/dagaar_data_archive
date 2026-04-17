@@ -1,0 +1,246 @@
+{% extends "templates/web.html" %}
+
+{% block title %}{{ _("Archived Data") }} - {{ doctype or "" }}{% endblock %}
+
+{% block page_content %}
+<div class="container dagaar-archive-browser" style="max-width:1400px; padding:24px 16px;">
+    <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px;">
+        <div>
+            <h2 style="margin:0;">{{ _("Archived") }} {{ doctype or _("Data") }}</h2>
+            <div class="text-muted" style="margin-top:4px;">
+                {{ _("Browse, search, filter, and print archived records.") }}
+            </div>
+        </div>
+        <div>
+            <a href="/app/archive-fiscal-year" class="btn btn-default btn-sm">
+                &larr; {{ _("Back to Archive Dashboard") }}
+            </a>
+        </div>
+    </div>
+
+    {% if not doctype %}
+        <div class="alert alert-warning" style="margin-top:24px;">
+            {{ _("Unknown doctype. Go back and select a valid archived doctype.") }}
+        </div>
+    {% else %}
+
+    <div style="margin-top:24px; background:#fff; border:1px solid #e5e7eb; border-radius:8px; padding:16px;">
+        <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end;">
+            <div style="flex:1; min-width:240px;">
+                <label class="form-label">{{ _("Fiscal Year") }}</label>
+                <select id="dagaar-fy-filter" class="form-control">
+                    <option value="">{{ _("All archived fiscal years") }}</option>
+                    {% for fy in archived_fiscal_years %}
+                        <option value="{{ fy.fiscal_year }}" data-company="{{ fy.company }}">
+                            {{ fy.fiscal_year }} ({{ fy.company or _("No company") }})
+                        </option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div style="flex:2; min-width:260px;">
+                <label class="form-label">{{ _("Search") }}</label>
+                <input type="text" id="dagaar-search" class="form-control"
+                       placeholder="{{ _('Search by name, party, etc.') }}">
+            </div>
+            <div>
+                <button id="dagaar-apply" class="btn btn-primary">{{ _("Apply") }}</button>
+                <button id="dagaar-reset" class="btn btn-default">{{ _("Reset") }}</button>
+                <button id="dagaar-export" class="btn btn-default">{{ _("Export CSV") }}</button>
+            </div>
+        </div>
+
+        {% if available_filters %}
+        <div style="margin-top:16px; display:flex; flex-wrap:wrap; gap:12px;">
+            {% for f in available_filters %}
+                <div style="flex:0 0 220px;">
+                    <label class="form-label" style="font-size:12px;">{{ f.label }}</label>
+                    {% if f.fieldtype == 'Date' %}
+                        <input type="date" class="form-control dagaar-extra-filter"
+                               data-fieldname="{{ f.fieldname }}" data-op="=" >
+                    {% elif f.fieldtype == 'Check' %}
+                        <select class="form-control dagaar-extra-filter"
+                                data-fieldname="{{ f.fieldname }}" data-op="=">
+                            <option value="">{{ _("Any") }}</option>
+                            <option value="1">{{ _("Yes") }}</option>
+                            <option value="0">{{ _("No") }}</option>
+                        </select>
+                    {% else %}
+                        <input type="text" class="form-control dagaar-extra-filter"
+                               data-fieldname="{{ f.fieldname }}" data-op="like"
+                               placeholder="{{ f.label }}">
+                    {% endif %}
+                </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+    </div>
+
+    <div style="margin-top:16px;">
+        <div id="dagaar-status" class="text-muted"></div>
+        <div style="overflow:auto; background:#fff; border:1px solid #e5e7eb; border-radius:8px; margin-top:8px;">
+            <table class="table table-hover" id="dagaar-results" style="margin:0;">
+                <thead><tr><th>{{ _("Loading...") }}</th></tr></thead>
+                <tbody></tbody>
+            </table>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-top:12px;">
+            <div id="dagaar-pagination-info" class="text-muted"></div>
+            <div>
+                <button id="dagaar-prev" class="btn btn-default btn-sm">&larr; {{ _("Previous") }}</button>
+                <button id="dagaar-next" class="btn btn-default btn-sm">{{ _("Next") }} &rarr;</button>
+            </div>
+        </div>
+    </div>
+    {% endif %}
+</div>
+
+<script>
+(function() {
+    var DOCTYPE = {{ doctype|tojson if doctype else '""' }};
+    var SLUG = {{ doctype_slug|tojson }};
+    if (!DOCTYPE) return;
+
+    var state = { start: 0, page_length: 20, order_by: "name desc" };
+
+    function buildFilters() {
+        var filters = [];
+        var fy = document.getElementById("dagaar-fy-filter").value;
+        if (fy) {
+            filters.push(["_archive_fiscal_year", "=", fy]);
+            var company = document.querySelector('#dagaar-fy-filter option[value="'+fy+'"]').dataset.company;
+            if (company) filters.push(["company", "=", company]);
+        }
+        document.querySelectorAll(".dagaar-extra-filter").forEach(function(el) {
+            var v = el.value;
+            if (v === "" || v === null) return;
+            var fn = el.dataset.fieldname;
+            var op = el.dataset.op || "=";
+            if (op === "like") v = "%" + v + "%";
+            filters.push([fn, op, v]);
+        });
+        return filters;
+    }
+
+    function escapeHtml(v) {
+        if (v === null || v === undefined) return "";
+        return String(v).replace(/[&<>"']/g, function(c) {
+            return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
+        });
+    }
+
+    function load() {
+        var filters = buildFilters();
+        var search = document.getElementById("dagaar-search").value;
+        document.getElementById("dagaar-status").textContent = "Loading...";
+        fetch("/api/method/dagaar_data_archive.dagaar_data_archive.api.browse.list_archived", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "X-Frappe-CSRF-Token": (window.frappe && frappe.csrf_token) || ""
+            },
+            body: new URLSearchParams({
+                doctype: DOCTYPE,
+                filters: JSON.stringify(filters),
+                start: state.start,
+                page_length: state.page_length,
+                order_by: state.order_by,
+                search: search || ""
+            })
+        }).then(function(r) { return r.json(); }).then(function(resp) {
+            var data = resp.message || {};
+            renderResults(data);
+        }).catch(function(e) {
+            document.getElementById("dagaar-status").innerHTML =
+                '<span class="text-danger">Error: ' + escapeHtml(e.toString()) + '</span>';
+        });
+    }
+
+    function renderResults(data) {
+        var cols = data.columns || [];
+        var rows = data.rows || [];
+        var table = document.getElementById("dagaar-results");
+        if (data.error) {
+            table.innerHTML = '<thead><tr><th>' + escapeHtml(data.error) + '</th></tr></thead>';
+            document.getElementById("dagaar-status").textContent = "";
+            return;
+        }
+        var thead = '<thead><tr>' + cols.map(function(c) {
+            return '<th>' + escapeHtml(c) + '</th>';
+        }).join('') + '<th>Actions</th></tr></thead>';
+        var tbody = '<tbody>' + rows.map(function(row) {
+            return '<tr>' + cols.map(function(c) {
+                return '<td>' + escapeHtml(row[c]) + '</td>';
+            }).join('') + '<td>' +
+                '<a href="/archived-data/' + encodeURIComponent(SLUG) + '/' + encodeURIComponent(row.name) + '" class="btn btn-xs btn-default">View</a> ' +
+                '<button class="btn btn-xs btn-default" onclick="dagaarPrint(\'' + encodeURIComponent(DOCTYPE) + '\',\'' + encodeURIComponent(row.name) + '\')">Print</button>' +
+            '</td></tr>';
+        }).join('') + '</tbody>';
+        if (rows.length === 0) {
+            tbody = '<tbody><tr><td colspan="'+(cols.length+1)+'" class="text-center text-muted" style="padding:32px;">No archived records found.</td></tr></tbody>';
+        }
+        table.innerHTML = thead + tbody;
+
+        var total = data.total || 0;
+        var start = data.start || 0;
+        var pl = data.page_length || 20;
+        var end = Math.min(start + rows.length, total);
+        document.getElementById("dagaar-pagination-info").textContent =
+            "Showing " + (rows.length ? (start + 1) : 0) + "-" + end + " of " + total;
+        document.getElementById("dagaar-status").textContent = "";
+
+        document.getElementById("dagaar-prev").disabled = (start === 0);
+        document.getElementById("dagaar-next").disabled = (end >= total);
+    }
+
+    document.getElementById("dagaar-apply").addEventListener("click", function() {
+        state.start = 0; load();
+    });
+    document.getElementById("dagaar-reset").addEventListener("click", function() {
+        document.getElementById("dagaar-fy-filter").value = "";
+        document.getElementById("dagaar-search").value = "";
+        document.querySelectorAll(".dagaar-extra-filter").forEach(function(el) { el.value = ""; });
+        state.start = 0; load();
+    });
+    document.getElementById("dagaar-prev").addEventListener("click", function() {
+        state.start = Math.max(0, state.start - state.page_length); load();
+    });
+    document.getElementById("dagaar-next").addEventListener("click", function() {
+        state.start = state.start + state.page_length; load();
+    });
+    document.getElementById("dagaar-export").addEventListener("click", function() {
+        var filters = buildFilters();
+        var search = document.getElementById("dagaar-search").value;
+        var params = new URLSearchParams({
+            doctype: DOCTYPE,
+            filters: JSON.stringify(filters),
+            search: search || ""
+        });
+        window.location.href =
+            "/api/method/dagaar_data_archive.dagaar_data_archive.api.browse.export_archived?" + params.toString();
+    });
+
+    window.dagaarPrint = function(dt, nm) {
+        var w = window.open("", "_blank", "width=900,height=700");
+        fetch("/api/method/dagaar_data_archive.dagaar_data_archive.api.browse.get_print_html", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "X-Frappe-CSRF-Token": (window.frappe && frappe.csrf_token) || ""
+            },
+            body: new URLSearchParams({ doctype: decodeURIComponent(dt), name: decodeURIComponent(nm) })
+        }).then(function(r){ return r.json(); }).then(function(resp){
+            var html = (resp && resp.message) || "";
+            w.document.write(
+                '<html><head><title>Print</title>' +
+                '<link rel="stylesheet" href="/assets/frappe/css/bootstrap.css">' +
+                '<style>body{padding:24px;font-family:sans-serif;} th,td{padding:6px;border:1px solid #ccc;} table{border-collapse:collapse;width:100%;margin-top:12px;}</style>' +
+                '</head><body>' + html + '<script>window.print();<\/script></body></html>'
+            );
+            w.document.close();
+        });
+    };
+
+    load();
+})();
+</script>
+{% endblock %}

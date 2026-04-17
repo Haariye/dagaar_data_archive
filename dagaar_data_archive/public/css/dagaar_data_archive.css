@@ -1,0 +1,46 @@
+/* Dagaar Data Archive styles */
+
+.dagaar-quick-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 8px 0;
+}
+
+.dagaar-quick-links .btn {
+    text-decoration: none;
+}
+
+.dagaar-dashboard {
+    margin-top: 8px;
+}
+
+.dagaar-stat-card {
+    background: #f8fafc;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    padding: 16px;
+    text-align: center;
+    margin-bottom: 12px;
+}
+
+.dagaar-stat-card .stat-number {
+    font-size: 28px;
+    font-weight: 600;
+    color: #2E86AB;
+}
+
+.dagaar-stat-card .stat-label {
+    color: #6b7280;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    margin-top: 4px;
+}
+
+.dagaar-archive-browser .form-label {
+    display: block;
+    font-weight: 500;
+    margin-bottom: 4px;
+    font-size: 13px;
+}

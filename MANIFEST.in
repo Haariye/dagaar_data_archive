@@ -1,0 +1,18 @@
+include MANIFEST.in
+include requirements.txt
+include *.json
+include *.md
+include *.py
+include *.txt
+recursive-include dagaar_data_archive *.css
+recursive-include dagaar_data_archive *.csv
+recursive-include dagaar_data_archive *.html
+recursive-include dagaar_data_archive *.ico
+recursive-include dagaar_data_archive *.js
+recursive-include dagaar_data_archive *.json
+recursive-include dagaar_data_archive *.md
+recursive-include dagaar_data_archive *.png
+recursive-include dagaar_data_archive *.py
+recursive-include dagaar_data_archive *.svg
+recursive-include dagaar_data_archive *.txt
+recursive-exclude dagaar_data_archive *.pyc
