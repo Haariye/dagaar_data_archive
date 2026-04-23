@@ -29,14 +29,12 @@ def _rules_for_user(user, permission):
     if not field:
         return []
 
-    # Rules targeting this user directly
     user_rules = frappe.get_all(
         "Archive Permission Rule",
         filters={"enabled": 1, "applies_to_type": "User", "user": user, field: 1},
         fields=["name", "company", "apply_to_all_companies"],
     )
 
-    # Rules targeting any of the user's roles
     roles = list(_user_roles(user))
     role_rules = []
     if roles:
@@ -51,7 +49,6 @@ def _rules_for_user(user, permission):
             fields=["name", "company", "apply_to_all_companies"],
         )
 
-    # Rules targeting Multiple Users (need to check child table)
     multi_rules = []
     candidates = frappe.get_all(
         "Archive Permission Rule",
@@ -84,7 +81,6 @@ def can(user, permission, company=None):
         if company and r.get("company") == company:
             return True
         if not company and r.get("company"):
-            # Rule exists for some company - allow at all if no company scope asked
             return True
     return False
 
@@ -97,3 +93,20 @@ def ensure_can(permission, company=None):
             + (f" for company {company}" if company else "") + ".",
             frappe.PermissionError,
         )
+
+
+@frappe.whitelist()
+def can_view_archived():
+    """Whitelisted endpoint used by list-view JS to decide whether to show
+    the 'Retrieve Archived Data' menu item."""
+    return {"allowed": can(frappe.session.user, "view")}
+
+
+@frappe.whitelist()
+def can_archive():
+    return {"allowed": can(frappe.session.user, "archive")}
+
+
+@frappe.whitelist()
+def can_restore():
+    return {"allowed": can(frappe.session.user, "restore")}

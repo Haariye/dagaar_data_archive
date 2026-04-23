@@ -1,19 +1,10 @@
 """
-Profit & Loss override.
+Profit & Loss override (v1.0.2).
 
-P&L reports movement within a period (from_date to to_date). If neither
-from_date nor to_date falls within an archived fiscal year, the live GL has
-all the needed rows - no adjustment is needed.
-
-BUT if the requested period crosses (or lies within) an archived fiscal year,
-we need to supply the period movement from Archive Account Balance.
-
-Our Archive Account Balance stores `period_debit` / `period_credit` per
-(fiscal_year, company, account). When the requested report period exactly
-matches an archived fiscal year, we add back those period amounts. When it
-partially overlaps, we cannot reconstruct month-level detail from aggregates
-- so we still add the full archived period amount if its fiscal year is
-entirely inside the request range.
+Column-aware: when the P&L has multiple columns (one per fiscal year in
+comparative mode), each archived year's column is populated directly
+from Archive Account Balance. The "equity change" flowing to Balance
+Sheet is therefore correct.
 """
 
 import frappe
@@ -23,6 +14,14 @@ from dagaar_data_archive.dagaar_data_archive.report_overrides.common import (
     safe_execute_original,
     get_filters_dict,
     has_any_archived_years,
+    detect_column_periods,
+    inject_column_values_from_archive,
+    get_account_meta_for_injected_rows,
+    _synthetic_account_row,
+)
+from dagaar_data_archive.dagaar_data_archive.archiver.balance_computer import (
+    find_archived_year_containing_period,
+    get_archived_year_period_movements,
 )
 
 
@@ -39,114 +38,167 @@ def execute(filters=None):
 
     if not has_any_archived_years(company):
         return result
-    if not from_date or not to_date:
-        return result
-
-    period_map = _get_archived_period_amounts(company, from_date, to_date)
-    if not period_map:
-        return result
 
     result = list(result) if isinstance(result, tuple) else list(result)
     if len(result) < 2 or not isinstance(result[1], list):
         return tuple(result)
 
+    columns = result[0] if len(result) > 0 else []
     data = result[1]
-    _inject_period_movements(data, period_map)
+
+    # Column-aware injection
+    columns_info = detect_column_periods(columns, filters)
+    if columns_info:
+        inject_column_values_from_archive(
+            data, columns_info, company, mode="period",
+        )
+
+    # Single-period: period inside single archived year
+    if company and from_date and to_date:
+        archived_fy = find_archived_year_containing_period(company, from_date, to_date)
+        if archived_fy:
+            periods = get_archived_year_period_movements(company, archived_fy)
+            _fill_single_column_pl(data, periods, company)
+            result[1] = data
+            return tuple(result)
+
+    # Spanning / live case
+    if from_date and to_date:
+        period_map = _archived_periods_in_range(company, from_date, to_date)
+        if period_map:
+            _inject_and_ensure_rows(data, period_map, company)
+
     result[1] = data
     return tuple(result)
 
 
-def _get_archived_period_amounts(company, from_date, to_date):
-    """
-    Return {account: net_credit_minus_debit} for archived fiscal years whose
-    entire date range falls within [from_date, to_date].
-
-    P&L is typically credit - debit for Income and debit - credit for Expenses;
-    ERPNext presents these with proper sign. We return the net (credit - debit)
-    for each account, because revenue accounts typically have credit balances
-    and expense accounts debit balances, and P&L rows sum algebraically.
-    """
-    from_d, to_d = getdate(from_date), getdate(to_date)
-
-    rows = frappe.db.sql(
-        """
-        SELECT aab.account,
-               SUM(IFNULL(aab.period_debit, 0)) AS debit,
-               SUM(IFNULL(aab.period_credit, 0)) AS credit
-        FROM `tabArchive Account Balance` aab
-        JOIN `tabFiscal Year` fy ON fy.name = aab.fiscal_year
-        WHERE aab.company = %s
-          AND aab.is_active = 1
-          AND fy.year_start_date >= %s
-          AND fy.year_end_date <= %s
-        GROUP BY aab.account
-        """,
-        (company, from_d, to_d),
-        as_dict=True,
-    )
-    result = {}
-    for r in rows:
-        result[r.account] = {
-            "debit": float(r.debit or 0),
-            "credit": float(r.credit or 0),
-        }
-    return result
+def _pl_signed(row, debit, credit):
+    root_type = (row.get("root_type") or "").lower() if isinstance(row, dict) else ""
+    net_cr = (credit or 0) - (debit or 0)
+    net_dr = (debit or 0) - (credit or 0)
+    if root_type == "income": return net_cr
+    if root_type == "expense": return net_dr
+    return net_cr
 
 
-def _inject_period_movements(rows, period_map):
-    """Add archived period movements back into the P&L rows."""
-    total_net = 0.0
+def _fill_single_column_pl(rows, periods, company):
+    if not periods:
+        return
+    existing = set()
     for row in rows:
         if not isinstance(row, dict):
             continue
         account = row.get("account")
-        if not account or account not in period_map:
+        if not account:
             continue
-        amounts = period_map[account]
-        # P&L income rows are stored as credit-net (positive); expense as
-        # debit-net (positive). We adjust numeric fields by the signed net
-        # that matches how the original row would have shown the amount:
-        # ERPNext stores P&L values such that income->positive, expense->positive.
-        # The row's sign convention can be inferred from the sign of its
-        # current numeric values, but as a safe approach, we add credit-debit
-        # for income-type fields (positive when credit > debit) and
-        # debit-credit for expense-type fields. Since we don't know account
-        # type reliably here, we use the GL convention:
-        #    net_dr = debit - credit  (positive for expense-like accounts)
-        # and let ERPNext's root_type column logic (if present) tell us sign.
-        net_dr = (amounts["debit"] or 0) - (amounts["credit"] or 0)
-        net_cr = -net_dr
+        existing.add(account)
+        if account in periods:
+            dr, cr = periods[account]
+            signed = _pl_signed(row, dr, cr)
+            _set_all_numeric(row, signed)
 
-        root_type = row.get("root_type") or ""
-        if root_type == "Income":
-            net = net_cr
-        elif root_type == "Expense":
-            net = net_dr
-        else:
-            # Fallback: add net_cr (safer for income-heavy customer sites)
-            net = net_cr
+    missing = {a: v for a, v in periods.items() if a not in existing}
+    if missing:
+        metas = get_account_meta_for_injected_rows(list(missing.keys()), company)
+        insertion_index = len(rows)
+        for i in range(len(rows) - 1, -1, -1):
+            r = rows[i]
+            if isinstance(r, dict) and not r.get("account"):
+                insertion_index = i
+                break
+        synth = []
+        for account, (dr, cr) in missing.items():
+            meta = metas.get(account)
+            if not meta: continue
+            signed = _pl_signed({"root_type": meta.root_type or ""}, dr, cr)
+            row = _synthetic_account_row(
+                meta, debit=dr, credit=cr,
+                period_debit=dr, period_credit=cr, balance=signed,
+            )
+            row["total"] = signed
+            synth.append(row)
+        for i, r in enumerate(synth):
+            rows.insert(insertion_index + i, r)
 
-        for k, v in list(row.items()):
-            if isinstance(v, (int, float)) and k not in (
-                "indent", "has_value", "is_group", "docstatus", "idx",
-            ):
-                try:
-                    row[k] = (row[k] or 0) + net
-                except Exception:
-                    pass
-        total_net += net
 
+def _archived_periods_in_range(company, from_date, to_date):
+    rows = frappe.db.sql(
+        """
+        SELECT aab.account,
+               SUM(IFNULL(aab.period_debit, 0)) AS d,
+               SUM(IFNULL(aab.period_credit, 0)) AS c
+        FROM `tabArchive Account Balance` aab
+        JOIN `tabFiscal Year` fy ON fy.name = aab.fiscal_year
+        WHERE aab.company = %s AND aab.is_active = 1
+          AND fy.year_start_date >= %s AND fy.year_end_date <= %s
+        GROUP BY aab.account
+        """,
+        (company, getdate(from_date), getdate(to_date)), as_dict=True,
+    )
+    return {r.account: (float(r.d or 0), float(r.c or 0)) for r in rows}
+
+
+def _inject_and_ensure_rows(rows, period_map, company):
+    existing = set()
+    total_signed = 0.0
     for row in rows:
         if not isinstance(row, dict):
             continue
-        name = (row.get("account_name") or row.get("label") or "").lower()
-        if name in ("total", "grand total", "net profit for the year",
-                    "net profit / loss", "net profit / loss for the year"):
-            for k, v in list(row.items()):
-                if isinstance(v, (int, float)) and k not in (
-                    "indent", "has_value", "is_group", "docstatus", "idx",
-                ):
-                    try:
-                        row[k] = (row[k] or 0) + total_net
-                    except Exception:
-                        pass
+        account = row.get("account")
+        if not account:
+            continue
+        existing.add(account)
+        if account not in period_map:
+            continue
+        dr, cr = period_map[account]
+        signed = _pl_signed(row, dr, cr)
+        if signed:
+            _add_to_all_numeric(row, signed)
+            total_signed += signed
+
+    missing = {a: v for a, v in period_map.items() if a not in existing}
+    if missing:
+        metas = get_account_meta_for_injected_rows(list(missing.keys()), company)
+        insertion_index = len(rows)
+        for i in range(len(rows) - 1, -1, -1):
+            r = rows[i]
+            if isinstance(r, dict) and not r.get("account"):
+                insertion_index = i
+                break
+        for idx, (account, (dr, cr)) in enumerate(missing.items()):
+            meta = metas.get(account)
+            if not meta: continue
+            signed = _pl_signed({"root_type": meta.root_type or ""}, dr, cr)
+            row = _synthetic_account_row(
+                meta, debit=dr, credit=cr,
+                period_debit=dr, period_credit=cr, balance=signed,
+            )
+            row["total"] = signed
+            rows.insert(insertion_index + idx, row)
+            total_signed += signed
+
+    if total_signed:
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            name = (row.get("account_name") or row.get("label") or "").lower()
+            if name in ("total", "grand total", "net profit for the year",
+                        "net profit / loss", "net profit / loss for the year"):
+                _add_to_all_numeric(row, total_signed)
+
+
+def _set_all_numeric(row, value):
+    skip = {"indent", "has_value", "is_group", "docstatus", "idx",
+            "_dagaar_archived", "_dagaar_tag"}
+    for k, v in list(row.items()):
+        if isinstance(v, (int, float)) and k not in skip:
+            row[k] = value
+
+
+def _add_to_all_numeric(row, delta):
+    skip = {"indent", "has_value", "is_group", "docstatus", "idx",
+            "_dagaar_archived", "_dagaar_tag"}
+    for k, v in list(row.items()):
+        if isinstance(v, (int, float)) and k not in skip:
+            try: row[k] = (row[k] or 0) + delta
+            except Exception: pass

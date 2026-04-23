@@ -2,52 +2,145 @@ frappe.ui.form.on('Data Archive Settings', {
     refresh: function(frm) {
         frm.disable_save();
 
-        // Quick links
         frm.set_df_property('quick_links_html', 'options', `
             <div class="dagaar-quick-links">
-                <a class="btn btn-default btn-sm" href="/app/archive-fiscal-year">
-                    <i class="fa fa-calendar"></i> Archived Fiscal Years
-                </a>
-                <a class="btn btn-default btn-sm" href="/app/archive-job-log">
-                    <i class="fa fa-list"></i> Job Logs
-                </a>
-                <a class="btn btn-default btn-sm" href="/app/archive-account-balance">
-                    <i class="fa fa-balance-scale"></i> Account Balances
-                </a>
-                <a class="btn btn-default btn-sm" href="/app/archive-doctype-config">
-                    <i class="fa fa-cog"></i> Doctype Config
-                </a>
-                <a class="btn btn-default btn-sm" href="/app/archive-permission-rule">
-                    <i class="fa fa-shield"></i> Permissions
-                </a>
-                <a class="btn btn-default btn-sm" href="/app/archive-audit-trail">
-                    <i class="fa fa-history"></i> Audit Trail
-                </a>
+                <a class="btn btn-default btn-sm" href="/app/archive-fiscal-year">Archived Fiscal Years</a>
+                <a class="btn btn-default btn-sm" href="/app/archive-job-log">Job Logs</a>
+                <a class="btn btn-default btn-sm" href="/app/archive-account-balance">Account Balances</a>
+                <a class="btn btn-default btn-sm" href="/app/archive-doctype-config">Doctype Config</a>
+                <a class="btn btn-default btn-sm" href="/app/archive-permission-rule">Permissions</a>
+                <a class="btn btn-default btn-sm" href="/app/archive-audit-trail">Audit Trail</a>
             </div>
         `);
 
-        // Primary action buttons
         frm.add_custom_button(__('Archive a Fiscal Year'), function() {
             show_archive_dialog(frm);
         }).addClass('btn-primary');
 
-        frm.add_custom_button(__('Refresh Stats'), function() {
-            load_dashboard(frm);
-        });
+        frm.add_custom_button(__('Refresh Stats'), function() { load_dashboard(frm); });
+
+        // Run diagnostic on load - show warning banner if orphans exist
+        run_diagnostic(frm);
+
+        // Diagnostic tools under their own menu
+        frm.add_custom_button(__('Diagnose Synthetic Rows'), function() {
+            frappe.call({
+                method: 'dagaar_data_archive.dagaar_data_archive.api.maintenance.diagnose',
+                callback: function(r) {
+                    if (r.message) show_diagnose_dialog(r.message);
+                }
+            });
+        }, __('Diagnostics'));
+
+        frm.add_custom_button(__('Clean Orphan Rows'), function() {
+            frappe.confirm(
+                __('Remove every synthetic opening row whose source fiscal year is NOT currently archived? This fixes "phantom balance" issues caused by failed restores or repeated archive/restore cycles.'),
+                function() {
+                    frappe.call({
+                        method: 'dagaar_data_archive.dagaar_data_archive.api.maintenance.clean_orphans',
+                        freeze: true, freeze_message: __('Cleaning orphans...'),
+                        callback: function(r) {
+                            if (r.message && r.message.success) {
+                                frappe.msgprint({
+                                    title: __('Orphans Cleaned'),
+                                    message: r.message.message,
+                                    indicator: 'green'
+                                });
+                                run_diagnostic(frm);
+                            }
+                        }
+                    });
+                }
+            );
+        }, __('Diagnostics'));
+
+        frm.add_custom_button(__('EMERGENCY: Remove ALL Synthetic Rows'), function() {
+            frappe.prompt([{
+                fieldtype: 'Data', fieldname: 'confirm_text',
+                label: __('Type CLEAN-ALL to confirm'), reqd: 1,
+                description: __('This removes EVERY synthetic opening row across ALL archived years. Balance Sheet opening will show zero for every archived year until you Recompute Balances on each Archive Fiscal Year record. Use only if diagnose shows corruption.')
+            }], function(values) {
+                if (values.confirm_text !== 'CLEAN-ALL') {
+                    frappe.msgprint(__('Cancelled.'));
+                    return;
+                }
+                frappe.call({
+                    method: 'dagaar_data_archive.dagaar_data_archive.api.maintenance.clean_all_synthetic_rows',
+                    freeze: true, freeze_message: __('Cleaning all synthetic rows...'),
+                    callback: function(r) {
+                        if (r.message && r.message.success) {
+                            frappe.msgprint({
+                                title: __('Cleaned'),
+                                message: r.message.message + '<br><br><b>Next step:</b> go to each Archive Fiscal Year record in Archived status and click Maintenance → Recompute Balances to restore carry-forward.',
+                                indicator: 'orange'
+                            });
+                            run_diagnostic(frm);
+                        }
+                    }
+                });
+            }, __('Emergency Cleanup'), __('Confirm Clean All'));
+        }, __('Diagnostics'));
 
         load_dashboard(frm);
         load_archived_years(frm);
     }
 });
 
+function run_diagnostic(frm) {
+    frappe.call({
+        method: 'dagaar_data_archive.dagaar_data_archive.api.maintenance.diagnose',
+        callback: function(r) {
+            if (!r.message) return;
+            var orphans = r.message.orphan_count || 0;
+            if (orphans > 0) {
+                frm.dashboard.clear_headline();
+                frm.set_intro(
+                    __('{0} orphan synthetic opening row group(s) detected. These are leftovers from past archive/restore cycles and may be inflating your Balance Sheet. Use "Diagnostics → Clean Orphan Rows" to fix.',
+                       [orphans]),
+                    'red'
+                );
+            }
+        }
+    });
+}
+
+function show_diagnose_dialog(data) {
+    var rows = (data.summary || []).map(function(r) {
+        var badge = r.is_orphan
+            ? '<span class="indicator red">ORPHAN</span>'
+            : '<span class="indicator green">Valid</span>';
+        return '<tr>' +
+            '<td>' + frappe.utils.escape_html(r.fiscal_year || '') + '</td>' +
+            '<td>' + frappe.utils.escape_html(r.company || '') + '</td>' +
+            '<td class="text-right">' + frappe.format(r.row_count || 0, {fieldtype: 'Int'}) + '</td>' +
+            '<td class="text-right">' + frappe.format(r.total_debit || 0, {fieldtype: 'Currency'}) + '</td>' +
+            '<td class="text-right">' + frappe.format(r.total_credit || 0, {fieldtype: 'Currency'}) + '</td>' +
+            '<td>' + badge + '</td>' +
+            '</tr>';
+    }).join('');
+
+    var html = '<table class="table table-bordered table-sm">' +
+               '<thead><tr><th>Fiscal Year</th><th>Company</th><th class="text-right">Rows</th>' +
+               '<th class="text-right">Total Debit</th><th class="text-right">Total Credit</th><th>Status</th></tr></thead>' +
+               '<tbody>' + (rows || '<tr><td colspan="6" class="text-center text-muted">No synthetic rows found.</td></tr>') + '</tbody>' +
+               '<tfoot><tr><th colspan="2">TOTAL</th>' +
+               '<th class="text-right">' + frappe.format(data.totals.row_count || 0, {fieldtype: 'Int'}) + '</th>' +
+               '<th class="text-right">' + frappe.format(data.totals.total_debit || 0, {fieldtype: 'Currency'}) + '</th>' +
+               '<th class="text-right">' + frappe.format(data.totals.total_credit || 0, {fieldtype: 'Currency'}) + '</th>' +
+               '<th></th></tr></tfoot></table>';
+
+    var d = new frappe.ui.Dialog({
+        title: __('Synthetic Opening Rows in Live GL'),
+        size: 'large',
+        fields: [{fieldtype: 'HTML', fieldname: 'content', options: html}],
+    });
+    d.show();
+}
+
 function load_dashboard(frm) {
     frappe.call({
         method: 'dagaar_data_archive.dagaar_data_archive.api.dashboard.get_dashboard_data',
-        callback: function(r) {
-            if (r.message) {
-                render_dashboard(frm, r.message);
-            }
-        }
+        callback: function(r) { if (r.message) render_dashboard(frm, r.message); }
     });
 }
 
@@ -55,30 +148,22 @@ function render_dashboard(frm, data) {
     const html = `
         <div class="dagaar-dashboard">
             <div class="row">
-                <div class="col-sm-3">
-                    <div class="dagaar-stat-card">
-                        <div class="stat-number">${data.total_archived_years || 0}</div>
-                        <div class="stat-label">Archived Years</div>
-                    </div>
-                </div>
-                <div class="col-sm-3">
-                    <div class="dagaar-stat-card">
-                        <div class="stat-number">${frappe.format(data.total_archived_records || 0, {fieldtype: 'Int'})}</div>
-                        <div class="stat-label">Archived Records</div>
-                    </div>
-                </div>
-                <div class="col-sm-3">
-                    <div class="dagaar-stat-card">
-                        <div class="stat-number">${data.total_companies || 0}</div>
-                        <div class="stat-label">Companies</div>
-                    </div>
-                </div>
-                <div class="col-sm-3">
-                    <div class="dagaar-stat-card">
-                        <div class="stat-number">${data.space_saved_mb || 0} MB</div>
-                        <div class="stat-label">Est. Space Saved</div>
-                    </div>
-                </div>
+                <div class="col-sm-3"><div class="dagaar-stat-card">
+                    <div class="stat-number">${data.total_archived_years || 0}</div>
+                    <div class="stat-label">Archived Years</div>
+                </div></div>
+                <div class="col-sm-3"><div class="dagaar-stat-card">
+                    <div class="stat-number">${frappe.format(data.total_archived_records || 0, {fieldtype: 'Int'})}</div>
+                    <div class="stat-label">Archived Records</div>
+                </div></div>
+                <div class="col-sm-3"><div class="dagaar-stat-card">
+                    <div class="stat-number">${data.total_companies || 0}</div>
+                    <div class="stat-label">Companies</div>
+                </div></div>
+                <div class="col-sm-3"><div class="dagaar-stat-card">
+                    <div class="stat-number">${data.space_saved_mb || 0} MB</div>
+                    <div class="stat-label">Est. Space Saved</div>
+                </div></div>
             </div>
         </div>
     `;
@@ -96,18 +181,20 @@ function load_archived_years(frm) {
                     <td>${frappe.utils.escape_html(y.company || '')}</td>
                     <td>${frappe.format(y.total_records || 0, {fieldtype: 'Int'})}</td>
                     <td>${frappe.datetime.str_to_user(y.archived_on)}</td>
-                    <td><span class="indicator ${y.status === 'Archived' ? 'green' : 'orange'}">${y.status}</span></td>
+                    <td><span class="indicator ${y.status === 'Archived' ? 'green' :
+                        y.status === 'Archiving' ? 'orange' :
+                        y.status === 'Failed' ? 'red' : 'blue'}">${y.status}</span></td>
                     <td>
-                        <button class="btn btn-xs btn-default" onclick="dagaar_view_year('${y.name}')">View</button>
-                        <button class="btn btn-xs btn-danger" onclick="dagaar_restore_year('${y.name}')">Restore</button>
+                        <a href="/app/archive-fiscal-year/${encodeURIComponent(y.name)}" class="btn btn-xs btn-default">Open</a>
                     </td>
                 </tr>
             `).join('');
-            const html = r.message.length === 0 ?
-                '<div class="text-muted">No fiscal years have been archived yet.</div>' :
-                `<table class="table table-bordered table-sm">
+            const html = r.message.length === 0
+                ? '<div class="text-muted">No fiscal years archived yet.</div>'
+                : `<table class="table table-bordered table-sm">
                     <thead><tr>
-                        <th>Fiscal Year</th><th>Company</th><th>Records</th><th>Archived On</th><th>Status</th><th>Actions</th>
+                        <th>Fiscal Year</th><th>Company</th><th>Records</th>
+                        <th>Archived On</th><th>Status</th><th>Actions</th>
                     </tr></thead>
                     <tbody>${rows}</tbody>
                 </table>`;
@@ -116,75 +203,34 @@ function load_archived_years(frm) {
     });
 }
 
-window.dagaar_view_year = function(name) {
-    frappe.set_route('Form', 'Archive Fiscal Year', name);
-};
-
-window.dagaar_restore_year = function(name) {
-    frappe.confirm(
-        __('Restore fiscal year {0}? All archived records will be moved back to live tables. This may take several minutes.', [name]),
-        function() {
-            frappe.show_alert({message: __('Restore started...'), indicator: 'blue'});
-            frappe.call({
-                method: 'dagaar_data_archive.dagaar_data_archive.api.restore.start_restore',
-                args: {fiscal_year_name: name},
-                callback: function(r) {
-                    if (r.message && r.message.success) {
-                        frappe.show_alert({message: __('Restore completed.'), indicator: 'green'});
-                        cur_frm.reload_doc();
-                    }
-                }
-            });
-        }
-    );
-};
-
 function show_archive_dialog(frm) {
     const d = new frappe.ui.Dialog({
         title: __('Archive a Fiscal Year'),
         fields: [
-            {
-                label: __('Fiscal Year'),
-                fieldname: 'fiscal_year',
-                fieldtype: 'Link',
-                options: 'Fiscal Year',
-                reqd: 1,
-                description: __('Select a past fiscal year to archive. Current year cannot be archived.')
-            },
-            {
-                label: __('Company'),
-                fieldname: 'company',
-                fieldtype: 'Link',
-                options: 'Company',
-                description: __('Leave blank to archive all companies for this fiscal year.')
-            },
-            {
-                fieldtype: 'HTML',
-                fieldname: 'preview_html'
-            }
+            { label: __('Fiscal Year'), fieldname: 'fiscal_year',
+              fieldtype: 'Link', options: 'Fiscal Year', reqd: 1,
+              description: __('Archive runs as a background job.') },
+            { label: __('Company'), fieldname: 'company',
+              fieldtype: 'Link', options: 'Company',
+              description: __('Leave blank to archive all companies.') },
+            { fieldtype: 'HTML', fieldname: 'preview_html' }
         ],
-        primary_action_label: __('Start Archiving'),
+        primary_action_label: __('Queue Archive Job'),
         primary_action: function(values) {
             frappe.confirm(
-                __('Start archiving {0}? This will move all records for that fiscal year into archive tables. Financial reports will continue to show correct numbers. This operation can be rolled back via Restore.', [values.fiscal_year]),
+                __('Queue archiving of {0}?', [values.fiscal_year]),
                 function() {
                     d.hide();
                     frappe.call({
                         method: 'dagaar_data_archive.dagaar_data_archive.api.archive.start_archive',
-                        args: {
-                            fiscal_year: values.fiscal_year,
-                            company: values.company || null
-                        },
-                        freeze: true,
-                        freeze_message: __('Archiving fiscal year {0}. Please wait...', [values.fiscal_year]),
+                        args: { fiscal_year: values.fiscal_year, company: values.company || null },
                         callback: function(r) {
                             if (r.message && r.message.success) {
-                                frappe.show_alert({
-                                    message: __('Fiscal year {0} archived. Records: {1}',
-                                        [values.fiscal_year, r.message.total_records]),
-                                    indicator: 'green'
+                                frappe.msgprint({
+                                    title: __('Archive Queued'),
+                                    message: r.message.message, indicator: 'blue'
                                 });
-                                frm.reload_doc();
+                                setTimeout(function() { frm.reload_doc(); }, 1500);
                             }
                         }
                     });
@@ -199,15 +245,12 @@ function show_archive_dialog(frm) {
         if (!fy) return;
         frappe.call({
             method: 'dagaar_data_archive.dagaar_data_archive.api.archive.preview_archive',
-            args: {fiscal_year: fy, company: co || null},
+            args: { fiscal_year: fy, company: co || null },
             callback: function(r) {
-                if (r.message) {
-                    d.fields_dict.preview_html.$wrapper.html(build_preview_html(r.message));
-                }
+                if (r.message) d.fields_dict.preview_html.$wrapper.html(build_preview_html(r.message));
             }
         });
     };
-
     d.show();
 }
 

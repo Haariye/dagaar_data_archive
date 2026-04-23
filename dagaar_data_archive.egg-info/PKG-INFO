@@ -1,0 +1,9 @@
+Metadata-Version: 2.4
+Name: dagaar_data_archive
+Version: 1.0.0
+Summary: Production-grade long-term data archive for ERPNext
+Author: Dagaar Technology
+Author-email: info@dagaartech.com
+Dynamic: author
+Dynamic: author-email
+Dynamic: summary
